@@ -10,77 +10,125 @@ same work would have cost on another model. It ships a dependency-free CLI
 and an optional local web dashboard.
 
 ```text
-$ tokenlens analyze latest
+$ tokenlens analyze tests/fixtures/sample-session.jsonl
 
-Session: Plan next phase for Information Verifier project
-=========================================================
-Project:   ~/projects/information-verifier
-When:      2026-07-27 17:24 -> 2026-09-11 07:05   (active 5h 19m, wall 45d 13h)
-Turns:     696 API calls for 34 prompts   subagents: 51   compactions: 1   API errors: 3
+Session: Fix failing test in app.py
+===================================
+Project:   C:/Users/Someone/Projects/demo-app
+Session:   sample-session
+When:      2026-09-01 10:00 -> 2026-09-01 10:03   (active 2m 55s, wall 2m 55s)
+Claude:    2.1.263   models: claude-opus-5, claude-sonnet-5   branch: main
+Turns:     6 API calls for 1 prompts   subagents: 0   compactions: 1   API errors: 1
 
 Cost
 ----
-Total (this conversation):  $319.74
-Subagents (51):             $113.07
-Total including subagents:  $432.81
+Total (this conversation):  $0.209
 
-Category                        Tokens     Cost  Share
------------------------------  -------  -------  -----
-Cache read (carrying context)  282.19M  $170.52    53%
-Cache write (1h)                 9.55M  $125.09
-Cache write (all)                9.55M  $125.09    39%
-Fresh input                       1.4K  $0.0089     0%
-Output (incl. thinking)           759K   $24.13     8%
+Category                       Tokens     Cost  Share
+-----------------------------  ------  -------  -----
+Cache read (carrying context)     64K   $0.031    15%
+Cache write (1h, 2x input)        17K   $0.167
+Cache write (5m, 1.25x input)       0    $0.00
+Cache write (all)                 17K   $0.167    80%
+Fresh input                        50  $0.0002     0%
+Output (incl. thinking)           580   $0.012     5%
 
-Carrying existing context:  $170.52 (53%)    New work:  $149.22
-Cache hit rate:             96.7% of prompt tokens served from cache
-Unit cost:                  $9.40 per prompt, $0.459 per API call
+Carrying existing context:  $0.031 (15%)    New work:  $0.179
+Cache hit rate:             79.4% of prompt tokens served from cache; cache saved $0.277 vs. uncached input
+Unit cost:                  $0.209 per prompt, $0.035 per API call
+
+By model (including subagents)
+------------------------------
+Model            Turns  Context tokens  Output tokens     Cost  Share
+---------------  -----  --------------  -------------  -------  -----
+claude-opus-5        5             76K            380   $0.206    99%
+claude-sonnet-5      1            5.0K            200  $0.0030     1%
 
 Context window
 --------------
-Peak 960K tokens, mean 419K per call.
+Peak 17K tokens, mean 14K per call.
 
-Phase    Turns  Start ctx  Peak ctx  End ctx     Cost
------  -------  ---------  --------  -------  -------
-    1    1-558        37K      960K     960K  $295.73
-    2  559-696        79K      326K     326K   $24.01
-  compaction after turn 558 (auto): 970K -> 26K
+Phase  Turns  Start ctx  Peak ctx  End ctx     Cost
+-----  -----  ---------  --------  -------  -------
+    1    1-5        12K       17K      17K   $0.206
+    2    6-6       5.0K      5.0K     5.0K  $0.0030
+  compaction after turn 5 (auto): 40K -> 5.0K at 2026-09-01 10:02
+
+Tool calls (this conversation)
+------------------------------
+Tool  Calls  Errors  Result chars  ~Tokens  Largest result
+----  -----  ------  ------------  -------  ---------------------
+Read      3                90,000      22K  30,000 C:/proj/app.py
+Edit      1                    26        6  26 C:/proj/app.py
+Bash      1       1            18        4  18 pytest -q
 
 Same conversation on another model (first-order estimate)
 ---------------------------------------------------------
 Model               Cost  vs. actual
 ----------------  ------  --------------
-Claude Fable 5.1  $299.47  -$20.27 (-6%)
-Claude Opus 5     $255.55  -$64.19 (-20%)
-Claude Sonnet 5   $102.22  -$217.52 (-68%)
-Claude Haiku 4.5   $51.11  -$268.63 (-84%)
+Claude Fable 5.1  $0.380  +$0.170 (+81%)
+Claude Opus 5     $0.214  +$0.0046 (+2%)
+Claude Sonnet 5   $0.086  -$0.124 (-59%)
+Claude Haiku 4.5  $0.043  -$0.167 (-80%)
 
 Findings
 --------
-Estimated avoidable spend: ~$105.27 of $319.74 (33%)
+Estimated avoidable spend: ~$0.040 of $0.209 (19%)
 
- 1. [CRIT] 292 turns ran with context above 400K tokens  (~$105.27 avoidable)
-      Turns 267-558 carried between 403K and 960K tokens of context. Re-
-      reading that context from cache cost $117 across the run. Had the
-      context been compacted to ~60K tokens at turn 267 (with /compact, or by
-      starting a fresh session for the next task), roughly $105 of that would
-      have been avoided.
+ 1. [WARN] Re-read an unchanged file (7.5K tokens)  (~$0.0053 avoidable)
+      Turn 3 read C:/proj/app.py again although it was read in turn 1 and not
+      modified since. The earlier copy was still in context, so this added
+      30,000 duplicate characters worth about $0.0053 over the rest of the
+      phase. The estimate counts 500 tokens, not ~7.5K: the next call, which
+      carries all of this turn's results, wrote only 500 tokens to cache.
+      Reference the earlier read or ask for a specific line range.
 
- 2. [info] Read pulled ~8K tokens into context  (~$2.18 avoidable)
-      Turn 1: Read(PROJECT_PLAN.md) returned 30,197 characters. Those tokens
-      were written to cache once and then re-read on each of the 557 turns
-      that followed before the next compaction, for about $2.18 in total.
-      Read a slice with offset/limit, or Grep for the lines you need.
+ 2. [info] Read pulled ~7.5K tokens into context  (~$0.035 avoidable)
+      Turn 1: Read(C:/proj/app.py) returned 30,000 characters. Those tokens
+      were written to cache by the next call and re-read on 3 more calls
+      before the next compaction, for about $0.035 in total. The estimate
+      counts 3.0K tokens, not ~7.5K: the next call, which carries all of this
+      turn's results, wrote only 3.0K tokens to cache. Read a slice with
+      offset/limit, or Grep for the lines you need.
+
+ 3. [info] Read pulled ~7.5K tokens into context  (~$0.0053 avoidable)
+      Turn 3: Read(C:/proj/app.py) returned 30,000 characters. Those tokens
+      were written to cache by the next call and re-read on 1 more call before
+      the next compaction, for about $0.0053 in total. The estimate counts 500
+      tokens, not ~7.5K: the next call, which carries all of this turn's
+      results, wrote only 500 tokens to cache. Read a slice with offset/limit,
+      or Grep for the lines you need.
+
+ 4. [info] Read pulled ~7.5K tokens into context
+      Turn 5: Read(C:/proj/app.py) returned 30,000 characters. No later call
+      in this phase carried that result (the context was compacted or the
+      session ended first), so no saving is counted. Read a slice with
+      offset/limit, or Grep for the lines you need.
+
+ 5. [info] 1 API error during the session
+      Claude Code logged 1x 429 rate_limit. These are not billed, but rate-
+      limit errors mean work stalled until the limit reset. If they cluster,
+      spread heavy sessions out or reduce context size so each turn consumes
+      less of the quota.
+
+Costs are API-equivalent estimates from recorded token counts at public per-
+token rates. Subscription (Pro/Max) users pay a flat fee; the figures show
+what the same usage would cost on the API and how it compares across sessions.
 ```
+
+That is the complete report for the synthetic transcript bundled with the
+tests, so the same command in a clone reproduces it (times print in your
+local time zone; this run used UTC).
 
 ## Why another token counter
 
 Most analyzers total up tokens and multiply by a rate. That answers "how
 much" but not "why", and in Claude Code the "why" is almost always the same
 thing: **the whole conversation is re-sent on every API call.** A file you
-read in turn 5 is paid for again, as a cache read, on turn 6, 7, 8 and every
-turn after that until the context is compacted. In long sessions this carry
-cost is over half the bill, and it is invisible in a token total.
+read in turn 5 is written to cache on turn 6 and paid for again, as a cache
+read, on turn 7, 8 and every turn after that until the context is
+compacted. In long sessions this carry cost is over half the bill, and it
+is invisible in a token total.
 
 tokenlens is built around that observation:
 
@@ -238,11 +286,16 @@ family fallbacks.
 | `estimated_pricing` | warning | A model ID not in the table; costs used family rates | none |
 
 Thresholds live in `tokenlens.findings.Thresholds` and can be tuned when
-calling the library directly. When a `context_bloat` finding exists, the
-per-result savings whose carry window overlaps its turn range in the same
-session are not added to the total, so the headline "estimated avoidable"
-figure never double counts, while findings from other sessions or other
-phases still count in full.
+calling the library directly. A tool result enters the context on the next
+call, which writes it to cache, and is re-read on every call after that
+until the next compaction. A result with no later call in its phase saves
+nothing, and a turn's results are never counted as more tokens than the
+next call wrote to cache. The headline "estimated avoidable" figure counts
+each tool result once, even when it is both a duplicate read and a large
+result. When a `context_bloat` finding exists, the per-result savings whose
+carry window overlaps its turn range in the same session are not added to
+the total, while findings from other sessions or other phases still count
+in full.
 
 ## Web dashboard
 

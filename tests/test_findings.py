@@ -268,11 +268,95 @@ def test_api_errors_summary():
     assert "1x 429 rate_limit" in api.detail and "1x 529 overloaded" in api.detail
 
 
+def test_reread_that_is_also_a_large_result_counts_once(sample_entries):
+    # Regression: the CI smoke test printed "~$0.330 of $0.209 (158%)" for
+    # the bundled sample. Turn 3 re-reads app.py (30,000 characters), so one
+    # tool result was priced by both duplicate_read and large_tool_result,
+    # and the total added both.
+    session = parse_entries(sample_entries)
+    findings = detect_findings(session)
+    dup = next(f for f in findings if f.rule == "duplicate_read")
+    large = [f for f in findings if f.rule == "large_tool_result"]
+    same = next(f for f in large if f.turns == [3])
+    assert dup.evidence["tool_use_id"] == same.evidence["tool_use_id"] == "toolu_3"
+    assert dup.est_dollars_saved == pytest.approx(same.est_dollars_saved) and dup.est_dollars_saved > 0
+    total = total_estimated_savings(findings)
+    assert total == pytest.approx(sum(f.est_dollars_saved for f in large))
+    assert total < session.cost.total
+
+
+def test_carry_starts_on_the_next_call_and_stops_at_compaction(sample_entries):
+    large = {f.turns[0]: f for f in detect_findings(parse_entries(sample_entries))
+             if f.rule == "large_tool_result"}
+    # Turn 1's result is written to cache by turn 2 and re-read on turns 3-5.
+    # Turn 2 wrote only 3,000 tokens, so that is all the result can have
+    # added, not the ~7,500 its 30,000 characters suggest. Opus 5 writes at
+    # $10/M (1h tier) and reads at $0.50/M.
+    assert large[1].est_tokens_saved == 3_000
+    assert large[1].est_dollars_saved == pytest.approx(3_000 * 10 / 1e6 + 3_000 * 0.5 / 1e6 * 3)
+    assert "re-read on 3 more calls" in large[1].detail
+    assert "counts 3.0K tokens, not ~7.5K" in large[1].detail
+    # Turn 5's result was compacted away before any later call carried it,
+    # so no recorded call paid for it.
+    assert large[5].evidence["carry_turns"] == 0
+    assert large[5].est_dollars_saved == 0.0 and large[5].est_tokens_saved == 0
+    assert "No later call in this phase carried that result" in large[5].detail
+
+
+@pytest.mark.parametrize("next_write, expected", [
+    (20_000, [10_000, 5_000]),   # room for both: the character estimates stand
+    (6_000, [4_000, 2_000]),     # less was written: shared in proportion to size
+])
+def test_parallel_results_never_exceed_the_next_calls_cache_write(next_write, expected):
+    # Turn 1 runs two Reads in parallel (40,000 and 20,000 characters, so
+    # ~10,000 and ~5,000 tokens); both results enter the prompt on turn 2.
+    entries = [
+        assistant_line("m1", "2026-09-01T10:00:00Z", tool_use_block("t1", "Read", {"file_path": "/a.py"}),
+                       usage(input_tokens=5, output_tokens=40, cache_1h=10_000)),
+        assistant_line("m1", "2026-09-01T10:00:00Z", tool_use_block("t2", "Read", {"file_path": "/b.py"}),
+                       usage(input_tokens=5, output_tokens=40, cache_1h=10_000)),
+        tool_result_line("2026-09-01T10:00:01Z", "t1", "a" * 40_000),
+        tool_result_line("2026-09-01T10:00:01Z", "t2", "b" * 20_000),
+        assistant_line("m2", "2026-09-01T10:00:10Z", text_block("done"),
+                       usage(input_tokens=5, output_tokens=40, cache_read=10_000, cache_1h=next_write)),
+    ]
+    findings = detect_findings(parse_entries(entries))
+    large = [f for f in findings if f.rule == "large_tool_result"]
+    assert [f.est_tokens_saved for f in large] == expected
+    # One later call carried them: a cache write at $10/M and no re-reads.
+    assert [f.est_dollars_saved for f in large] == pytest.approx([t * 10 / 1e6 for t in expected])
+    assert all(("The estimate counts" in f.detail) == (next_write < 15_000) for f in large)
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_carry_prices_the_cache_write_at_the_rate_the_next_call_paid(split):
+    # Regression: the write was always priced at the 1-hour rate (2x input),
+    # so a session that wrote at the 5-minute tier (1.25x), or an older
+    # transcript without the TTL split (split=False), could report more
+    # avoidable spend than it cost.
+    entries = [
+        assistant_line("m1", "2026-09-01T10:00:00Z", tool_use_block("t1", "Read", {"file_path": "/big.py"}),
+                       usage(input_tokens=3, output_tokens=40, cache_5m=12_000, split=split)),
+        tool_result_line("2026-09-01T10:00:01Z", "t1", "z" * 100_000),
+        assistant_line("m2", "2026-09-01T10:00:10Z", text_block("done"),
+                       usage(input_tokens=3, output_tokens=40, cache_read=12_000, cache_5m=25_100, split=split)),
+    ]
+    session = parse_entries(entries)
+    findings = detect_findings(session)
+    large = next(f for f in findings if f.rule == "large_tool_result")
+    # ~25,000 tokens, written once by turn 2 at Opus 5's 5-minute rate ($6.25/M).
+    assert large.est_dollars_saved == pytest.approx(25_000 * 6.25 / 1e6)
+    assert total_estimated_savings(findings) < session.cost.total
+
+
 def test_total_estimated_savings_avoids_double_counting(sample_entries):
     session = parse_entries(sample_entries)
     findings = detect_findings(session)
-    # No bloat finding: every dollar estimate counts.
-    assert total_estimated_savings(findings) == pytest.approx(sum(f.est_dollars_saved for f in findings))
+    # No bloat finding, so every saving counts, but the turn-3 re-read is one
+    # tool result priced by both carry rules: it counts once.
+    reread = next(f for f in findings if f.rule == "duplicate_read")
+    assert total_estimated_savings(findings) == pytest.approx(
+        sum(f.est_dollars_saved for f in findings) - reread.est_dollars_saved)
 
     # With a bloat finding, per-result rules are excluded.
     entries = []

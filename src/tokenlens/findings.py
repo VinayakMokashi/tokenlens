@@ -31,7 +31,8 @@ from .pricing import DEFAULT_TABLE, MILLION, PricingTable, Rates
 SEVERITY_ORDER = {"critical": 3, "warning": 2, "info": 1}
 
 #: Rules whose saving is the carry cost of specific tokens. Their savings
-#: overlap with a context_bloat finding covering the same turns.
+#: overlap with a context_bloat finding covering the same turns, and with
+#: each other when one tool result is both a duplicate read and a large one.
 CARRY_RULES = ("large_tool_result", "duplicate_read")
 
 
@@ -79,12 +80,52 @@ def _phase_end_index(turn: Turn, phase_bounds: Sequence[Tuple[int, int]]) -> int
     return turn.index
 
 
-def _carry_cost(token_count: int, rates: Rates, carry_turns: int) -> float:
-    """Cost to write ``token_count`` tokens once (1h tier, Claude Code's
-    default) and re-read them on ``carry_turns`` later turns."""
-    write = token_count / MILLION * rates.cache_write_1h
-    reads = token_count / MILLION * rates.cache_read * carry_turns
+def _carry_cost(token_count: int, rates: Rates, carry_turns: int, following: Optional[Turn]) -> float:
+    """Cost of carrying ``token_count`` tokens of a tool result on the
+    ``carry_turns`` calls that followed it in its phase. The first of those
+    calls, ``following``, writes them to cache at the rate it paid for its
+    cache writes (the 1h and 5m tiers differ), and each later one re-reads
+    them. With no later call (the context was compacted, or the session
+    ended, first) no recorded call paid for them."""
+    if carry_turns <= 0 or following is None or following.usage.cache_write_tokens <= 0:
+        return 0.0
+    write = token_count * following.cost.cache_write_cost / following.usage.cache_write_tokens
+    reads = token_count / MILLION * rates.cache_read * (carry_turns - 1)
     return write + reads
+
+
+def _next_in_phase(session: Session, position: int, carry_turns: int) -> Optional[Turn]:
+    """The call after ``session.turns[position]``, if it is in the same phase."""
+    if carry_turns > 0 and position + 1 < len(session.turns):
+        return session.turns[position + 1]
+    return None
+
+
+def _carried_tokens(turn: Turn, following: Optional[Turn]) -> List[int]:
+    """Tokens each of ``turn``'s tool results added to the context, in call
+    order. ``following`` is the next call in the same phase, or None.
+
+    A result's size is estimated from its characters, but every result of
+    a turn enters the prompt on the next call, so together they can never
+    be more than that call wrote to cache. A larger estimate is scaled
+    down to the recorded count."""
+    estimates = [(call.result_chars or 0) // CHARS_PER_TOKEN for call in turn.tool_calls]
+    if following is None:
+        return [0] * len(estimates)
+    written = following.usage.cache_write_tokens
+    total = sum(estimates)
+    if total <= written:
+        return estimates
+    return [estimate * written // total for estimate in estimates]
+
+
+def _scaled_note(token_count: int, carried: int, following: Optional[Turn]) -> str:
+    """Sentence explaining an estimate that recorded usage scaled down."""
+    if following is None or carried >= token_count:
+        return ""
+    return (f" The estimate counts {fmt_tokens(carried)} tokens, not ~{fmt_tokens(token_count)}: the "
+            f"next call, which carries all of this turn's results, wrote only "
+            f"{fmt_tokens(following.usage.cache_write_tokens)} tokens to cache.")
 
 
 def _read_path(target: str) -> str:
@@ -98,16 +139,25 @@ def _read_path(target: str) -> str:
 def rule_large_tool_results(session: Session, pricing: PricingTable, th: Thresholds,
                             phase_bounds: Sequence[Tuple[int, int]]) -> List[Finding]:
     out: List[Finding] = []
-    for turn in session.turns:
+    for position, turn in enumerate(session.turns):
         rates = pricing.resolve(turn.model, turn.speed).rates
         phase_end = _phase_end_index(turn, phase_bounds)
         carry_turns = phase_end - turn.index
-        for call in turn.tool_calls:
+        following = _next_in_phase(session, position, carry_turns)
+        for call, carried in zip(turn.tool_calls, _carried_tokens(turn, following)):
             chars = call.result_chars or 0
             if chars < th.large_result_chars:
                 continue
             token_count = chars // CHARS_PER_TOKEN
-            dollars = _carry_cost(token_count, rates, carry_turns)
+            dollars = _carry_cost(carried, rates, carry_turns, following)
+            if following is None:
+                carry = ("No later call in this phase carried that result (the context was compacted "
+                         "or the session ended first), so no saving is counted.")
+            else:
+                reads = carry_turns - 1
+                carry = (f"Those tokens were written to cache by the next call and re-read on {reads} more "
+                         f"call{'s' if reads != 1 else ''} before the next compaction, for about "
+                         f"{money(dollars)} in total.{_scaled_note(token_count, carried, following)}")
             severity = "warning" if chars >= th.huge_result_chars else "info"
             hint = {
                 "Read": "Read a slice with offset/limit, or Grep for the lines you need.",
@@ -120,17 +170,13 @@ def rule_large_tool_results(session: Session, pricing: PricingTable, th: Thresho
                 rule="large_tool_result",
                 severity=severity,
                 title=f"{call.name} pulled ~{fmt_tokens(token_count)} tokens into context",
-                detail=(
-                    f"Turn {turn.index}: {call.name}({call.target}) returned {chars:,} characters. "
-                    f"Those tokens were written to cache once and then re-read on each of the "
-                    f"{carry_turns} turns that followed before the next compaction, for about "
-                    f"{money(dollars)} in total. {hint}"
-                ),
+                detail=(f"Turn {turn.index}: {call.name}({call.target}) returned {chars:,} characters. "
+                        f"{carry} {hint}"),
                 turns=[turn.index],
-                est_tokens_saved=token_count,
+                est_tokens_saved=carried,
                 est_dollars_saved=dollars,
                 evidence={"tool": call.name, "target": call.target, "chars": chars,
-                          "carry_turns": carry_turns, "carry_until": phase_end},
+                          "carry_turns": carry_turns, "carry_until": phase_end, "tool_use_id": call.id},
             ))
     return out
 
@@ -143,11 +189,12 @@ def rule_duplicate_reads(session: Session, pricing: PricingTable, th: Thresholds
     duplicates; the large-result rule actively recommends slicing."""
     out: List[Finding] = []
     last_read_turn: Dict[str, int] = {}
-    for turn in session.turns:
+    for position, turn in enumerate(session.turns):
         rates = pricing.resolve(turn.model, turn.speed).rates
         phase_end = _phase_end_index(turn, phase_bounds)
         carry_turns = phase_end - turn.index
-        for call in turn.tool_calls:
+        following = _next_in_phase(session, position, carry_turns)
+        for call, carried in zip(turn.tool_calls, _carried_tokens(turn, following)):
             if call.name in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
                 edited = _read_path(call.target)
                 for key in [k for k in last_read_turn if _read_path(k) == edited]:
@@ -159,7 +206,7 @@ def rule_duplicate_reads(session: Session, pricing: PricingTable, th: Thresholds
             previous = last_read_turn.get(call.target)
             if previous is not None and chars >= th.duplicate_read_min_chars:
                 token_count = chars // CHARS_PER_TOKEN
-                dollars = _carry_cost(token_count, rates, carry_turns)
+                dollars = _carry_cost(carried, rates, carry_turns, following)
                 out.append(Finding(
                     rule="duplicate_read",
                     severity="warning",
@@ -168,13 +215,14 @@ def rule_duplicate_reads(session: Session, pricing: PricingTable, th: Thresholds
                         f"Turn {turn.index} read {call.target} again although it was read in turn {previous} "
                         f"and not modified since. The earlier copy was still in context, so this added "
                         f"{chars:,} duplicate characters worth about {money(dollars)} over the rest "
-                        f"of the phase. Reference the earlier read or ask for a specific line range."
+                        f"of the phase.{_scaled_note(token_count, carried, following)} Reference the "
+                        f"earlier read or ask for a specific line range."
                     ),
                     turns=[previous, turn.index],
-                    est_tokens_saved=token_count,
+                    est_tokens_saved=carried,
                     est_dollars_saved=dollars,
                     evidence={"path": call.target, "first_turn": previous, "chars": chars,
-                              "carry_turns": carry_turns, "carry_until": phase_end},
+                              "carry_turns": carry_turns, "carry_until": phase_end, "tool_use_id": call.id},
                 ))
             last_read_turn[call.target] = turn.index
     return out
@@ -463,8 +511,10 @@ def total_estimated_savings(findings: Sequence[Finding]) -> float:
     across its turn range, so a large_tool_result or duplicate_read whose
     carry window overlaps that range *in the same session* is not added
     on top. Findings from other sessions, or from turns outside the bloat
-    range, count in full. Works on a single session's findings and on a
-    pooled cross-session list alike.
+    range, count in full. A re-read that is also a large result produces
+    both a duplicate_read and a large_tool_result priced on the same
+    tokens; that tool result counts once. Works on a single session's
+    findings and on a pooled cross-session list alike.
     """
     bloat_ranges: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
     for f in findings:
@@ -472,6 +522,7 @@ def total_estimated_savings(findings: Sequence[Finding]) -> float:
             bloat_ranges[f.session_id].append((f.turns[0], f.turns[-1]))
 
     total = 0.0
+    per_result: Dict[Tuple[str, int, str], float] = {}
     for f in findings:
         if f.rule in CARRY_RULES and f.turns:
             origin = f.turns[-1]
@@ -479,5 +530,9 @@ def total_estimated_savings(findings: Sequence[Finding]) -> float:
             if any(origin <= last and carry_until >= first
                    for first, last in bloat_ranges.get(f.session_id, ())):
                 continue
+            result_id = f.evidence.get("tool_use_id") or f.evidence.get("target") or f.evidence.get("path") or ""
+            key = (f.session_id, origin, str(result_id))
+            per_result[key] = max(per_result.get(key, 0.0), f.est_dollars_saved)
+            continue
         total += f.est_dollars_saved
-    return total
+    return total + sum(per_result.values())

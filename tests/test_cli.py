@@ -31,6 +31,15 @@ def test_analyze_by_path_renders_text_report(capsys, sample_session_path):
     assert "API-equivalent" in out
 
 
+def test_analyze_avoidable_spend_stays_within_session_cost(capsys, sample_session_path):
+    # Regression: this line read "~$0.330 of $0.209 (158%)" when one re-read
+    # was counted twice and results were charged for calls that never
+    # carried them.
+    code, out, _ = run(capsys, "analyze", sample_session_path)
+    assert code == 0
+    assert "Estimated avoidable spend: ~$0.040 of $0.209 (19%)" in out
+
+
 def test_analyze_latest_and_prefix(capsys, projects_dir):
     code, out, _ = run(capsys, "--projects-dir", projects_dir, "analyze", "latest")
     assert code == 0 and SESSION_ID in out
